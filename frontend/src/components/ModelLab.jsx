@@ -3,15 +3,46 @@ import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid,
   LineChart, Line, Legend,
 } from "recharts";
-import { Card, CardHeader, Spinner, Badge } from "./ui/Primitives";
-import { api, inr } from "../lib/api";
+import { Card, CardHeader, Spinner, Badge, ErrorState } from "./ui/Primitives";
+import { api, inr, formatApiError, waitForBackend, warmupLabel } from "../lib/api";
 
 const TICK = { fontSize: 11, fill: "#64748B" };
 
 export default function ModelLab() {
   const [a, setA] = useState(null);
-  useEffect(() => { api.get("/analytics").then(({ data }) => setA(data)); }, []);
-  if (!a) return <div className="card p-10"><Spinner /></div>;
+  const [warmup, setWarmup] = useState({});
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    setError("");
+    (async () => {
+      try {
+        const ready = await waitForBackend({
+          isAlive: () => alive,
+          onProgress: (info) => { if (alive) setWarmup(info); },
+        });
+        if (!alive || !ready) return;
+        const { data } = await api.get("/analytics", { timeout: 180000 });
+        if (alive) setA(data);
+      } catch (err) {
+        if (alive) setError(formatApiError(err));
+      }
+    })();
+    return () => { alive = false; };
+  }, [attempt]);
+
+  if (error) {
+    return (
+      <ErrorState
+        title="Model Lab could not load"
+        message={error}
+        onRetry={() => setAttempt((n) => n + 1)}
+      />
+    );
+  }
+  if (!a) return <div className="card p-10"><Spinner label={warmupLabel(warmup, "Loading model metrics")} /></div>;
 
   const rows = Object.entries(a.metrics).map(([n, m]) => ({
     name: n, ...m, r2_pct: +(m.r2 * 100).toFixed(2),

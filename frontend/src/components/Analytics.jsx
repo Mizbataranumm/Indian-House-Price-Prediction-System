@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Card, CardHeader, Spinner } from "./ui/Primitives";
-import { api, inr } from "../lib/api";
+import { Card, CardHeader, Spinner, ErrorState } from "./ui/Primitives";
+import { api, inr, formatApiError, waitForBackend, warmupLabel } from "../lib/api";
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid,
 } from "recharts";
@@ -26,8 +26,39 @@ function colorFor(v) {
 
 export default function Analytics() {
   const [a, setA] = useState(null);
-  useEffect(() => { api.get("/analytics").then(({ data }) => setA(data)); }, []);
-  if (!a) return <div className="card p-10"><Spinner /></div>;
+  const [warmup, setWarmup] = useState({});
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    setError("");
+    (async () => {
+      try {
+        const ready = await waitForBackend({
+          isAlive: () => alive,
+          onProgress: (info) => { if (alive) setWarmup(info); },
+        });
+        if (!alive || !ready) return;
+        const { data } = await api.get("/analytics", { timeout: 180000 });
+        if (alive) setA(data);
+      } catch (err) {
+        if (alive) setError(formatApiError(err));
+      }
+    })();
+    return () => { alive = false; };
+  }, [attempt]);
+
+  if (error) {
+    return (
+      <ErrorState
+        title="Analytics could not load"
+        message={error}
+        onRetry={() => setAttempt((n) => n + 1)}
+      />
+    );
+  }
+  if (!a) return <div className="card p-10"><Spinner label={warmupLabel(warmup, "Loading analytics")} /></div>;
 
   const labels = a.correlation.labels;
   const matrix = a.correlation.matrix;

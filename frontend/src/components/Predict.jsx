@@ -4,8 +4,8 @@ import {
   LineChart, Line, ReferenceLine, Cell,
 } from "recharts";
 import { Sparkles, BadgeCheck, Loader2, FileText } from "lucide-react";
-import { Card, CardHeader, Badge } from "./ui/Primitives";
-import { api, inr, sessionId } from "../lib/api";
+import { Card, CardHeader, Badge, Spinner, ErrorState } from "./ui/Primitives";
+import { api, inr, sessionId, formatApiError, waitForBackend, warmupLabel } from "../lib/api";
 
 const TICK = { fontSize: 11, fill: "#64748B" };
 
@@ -25,17 +25,34 @@ export default function Predict() {
   const [whatif, setWhatif] = useState(null);
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [warmup, setWarmup] = useState({});
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    api.get("/dataset/summary").then(({ data }) => {
-      setMeta(data);
-      // Pick a sensible default locality for Mumbai
-      const loc = data.localities_by_city.Mumbai?.[0] || DEFAULTS.locality;
-      const init = { ...DEFAULTS, locality: loc };
-      setForm(init);
-      runPredict(init);
-    });
-  }, []);
+    let alive = true;
+    setError("");
+    (async () => {
+      try {
+        const ready = await waitForBackend({
+          isAlive: () => alive,
+          onProgress: (info) => { if (alive) setWarmup(info); },
+        });
+        if (!alive || !ready) return;
+        const { data } = await api.get("/dataset/summary", { timeout: 180000 });
+        if (!alive) return;
+        setMeta(data);
+        // Pick a sensible default locality for Mumbai
+        const loc = data.localities_by_city.Mumbai?.[0] || DEFAULTS.locality;
+        const init = { ...DEFAULTS, locality: loc };
+        setForm(init);
+        runPredict(init);
+      } catch (err) {
+        if (alive) setError(formatApiError(err));
+      }
+    })();
+    return () => { alive = false; };
+  }, [attempt]);
 
   const update = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
@@ -82,6 +99,19 @@ export default function Predict() {
   const localities = meta?.localities_by_city?.[form.city] || [];
   const amenityList = meta?.ui_amenities || [];
   const amenityLabel = meta?.amenity_labels || {};
+
+  if (error) {
+    return (
+      <ErrorState
+        title="Predictor could not load"
+        message={error}
+        onRetry={() => setAttempt((n) => n + 1)}
+      />
+    );
+  }
+  if (!meta) {
+    return <div className="card p-10"><Spinner label={warmupLabel(warmup, "Loading predictor")} /></div>;
+  }
 
   return (
     <div className="grid lg:grid-cols-[420px_1fr] gap-6">

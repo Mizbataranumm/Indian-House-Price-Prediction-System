@@ -9,11 +9,12 @@ stability. Produces the analytics artifacts consumed by the frontend.
 from __future__ import annotations
 
 import os
+import gc
 import time
 import logging
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -26,10 +27,14 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.svm import SVR
 from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
 import xgboost as xgb
+import joblib
 
 import dataset as ds_mod
 
 log = logging.getLogger("ml")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CACHE_PATH = os.path.join(BASE_DIR, "pipeline_cache.joblib")
+
 FAST_TRAINING = os.environ.get(
     "FAST_TRAINING",
     "1" if os.environ.get("RENDER") else "0",
@@ -71,6 +76,9 @@ def _models() -> Dict[str, Any]:
     xgb_depth = 4 if FAST_TRAINING else 6
     lasso_iters = 8000 if FAST_TRAINING else 20000
     svr_c = 4.0 if FAST_TRAINING else 5.0
+    # Render free tier shares a multi-core host with a 512MB RAM cap;
+    # n_jobs=-1 spawns worker processes/threads that can trigger OOM kills.
+    n_jobs = 1 if FAST_TRAINING else -1
     return {
         "Linear Regression": LinearRegression(),
         "Ridge Regression":  Ridge(alpha=1.0, random_state=42),
@@ -79,11 +87,11 @@ def _models() -> Dict[str, Any]:
         "Random Forest":     RandomForestRegressor(
             n_estimators=rf_estimators, max_depth=rf_depth,
             min_samples_leaf=3,
-            n_jobs=-1, random_state=42),
+            n_jobs=n_jobs, random_state=42),
         "XGBoost":           xgb.XGBRegressor(
             n_estimators=xgb_estimators, max_depth=xgb_depth,
             learning_rate=0.08,
-            subsample=0.9, colsample_bytree=0.9, random_state=42, n_jobs=-1,
+            subsample=0.9, colsample_bytree=0.9, random_state=42, n_jobs=n_jobs,
             tree_method="hist"),
         "SVR":               SVR(kernel="rbf", C=svr_c, epsilon=0.05,
                                  gamma="scale"),
@@ -119,7 +127,26 @@ class TrainArtifacts:
     feature_means: Dict[str, float] = field(default_factory=dict)
     train_size: int = 0
     test_size: int = 0
+    n_rows: int = 0
     trained_at: float = 0.0
+    dataset_summary: Dict[str, Any] = field(default_factory=dict)
+
+
+def _compute_dataset_summary(df: pd.DataFrame) -> Dict[str, Any]:
+    cities = sorted(df["city"].unique().tolist())
+    top_localities: Dict[str, List[str]] = {}
+    for c in cities:
+        s = df[df["city"] == c]["locality"].value_counts().head(20)
+        top_localities[c] = s.index.tolist()
+    return {
+        "cities": cities,
+        "localities_by_city": top_localities,
+        "n_rows": int(len(df)),
+        "price_min": float(df["price_inr"].min()),
+        "price_max": float(df["price_inr"].max()),
+        "price_mean": float(df["price_inr"].mean()),
+        "price_median": float(df["price_inr"].median()),
+    }
 
 
 class MLPipeline:
@@ -137,15 +164,52 @@ class MLPipeline:
         self.training_current_model = ""
         self.training_models_total = 0
         self.training_models_done = 0
+        self.training_error: Optional[str] = None
         # Per-locality and city ₹/sqft medians used to fill engineered features
         # for new (user-input) rows — built from training rows ONLY.
         self._loc_psf: Dict[tuple, float] = {}
         self._city_psf: Dict[str, float] = {}
 
     # ---------- public API ----------
+    def _load_cache(self) -> bool:
+        if not os.path.exists(CACHE_PATH):
+            return False
+        try:
+            log.info("Loading cached ML pipeline from %s", CACHE_PATH)
+            cached = joblib.load(CACHE_PATH)
+            self.fitted = cached["fitted"]
+            self.artifacts = cached["artifacts"]
+            self._loc_psf = cached["loc_psf"]
+            self._city_psf = cached["city_psf"]
+            legacy_df = cached.get("df")
+            if not getattr(self.artifacts, "dataset_summary", None) and legacy_df is not None:
+                self.artifacts.dataset_summary = _compute_dataset_summary(legacy_df)
+            if not getattr(self.artifacts, "n_rows", 0):
+                self.artifacts.n_rows = (
+                    len(legacy_df) if legacy_df is not None
+                    else (self.artifacts.train_size + self.artifacts.test_size)
+                )
+            # Release heavy training frames not needed at inference time.
+            self.df = None
+            self.test_preds = {}
+            del cached, legacy_df
+            gc.collect()
+            self.training_in_progress = False
+            self.training_current_model = ""
+            self.training_error = None
+            log.info("Loaded cached ML pipeline (best=%s, rows=%d)",
+                     self.artifacts.best_model_name,
+                     self.artifacts.n_rows)
+            return True
+        except Exception as e:
+            log.warning("Could not load cached pipeline (%s), will train fresh: %s", CACHE_PATH, e)
+            return False
+
     def ensure_trained(self) -> None:
         with self._lock:
-            if self.fitted:
+            if self.fitted and self.artifacts.best_model_name:
+                return
+            if self._load_cache():
                 return
             self._train()
 
@@ -257,6 +321,17 @@ class MLPipeline:
         self.training_in_progress = True
         self.training_current_model = "Preparing dataset"
         self.training_models_done = 0
+        self.training_error = None
+        try:
+            self._train_impl()
+        except Exception as exc:
+            self.training_error = str(exc)
+            raise
+        finally:
+            self.training_current_model = ""
+            self.training_in_progress = False
+
+    def _train_impl(self) -> None:
         df = ds_mod.build_canonical(force=False)
         df = _remove_outliers(df, ["price_per_sqft"], k=2.5)
         df = _remove_outliers(df, ["area_sqft"], k=3.0)
@@ -474,8 +549,27 @@ class MLPipeline:
             f: float(Xtr[f].mean()) for f in NUMERIC_FEATURES
             if f in Xtr.columns
         }
-        self.training_current_model = ""
-        self.training_in_progress = False
+        self.artifacts.n_rows = int(len(self.df))
+        self.artifacts.dataset_summary = _compute_dataset_summary(self.df)
+
+        # Free training frames and test predictions before caching/serving
+        self.X_train = self.X_test = self.y_train = self.y_test = None
+        self.test_preds = {}
+        self.df = None
+        gc.collect()
+
+        # Cache to disk for instant (<1s) subsequent startups
+        try:
+            cached_data = {
+                "fitted": self.fitted,
+                "artifacts": self.artifacts,
+                "loc_psf": self._loc_psf,
+                "city_psf": self._city_psf,
+            }
+            joblib.dump(cached_data, CACHE_PATH, compress=3)
+            log.info("Successfully persisted ML pipeline cache to %s", CACHE_PATH)
+        except Exception as e:
+            log.warning("Failed to save ML pipeline cache: %s", e)
 
     def to_dict(self) -> Dict[str, Any]:
         a = self.artifacts
@@ -502,7 +596,7 @@ class MLPipeline:
             "train_size": a.train_size,
             "test_size": a.test_size,
             "trained_at": a.trained_at,
-            "n_rows": int(len(self.df)) if self.df is not None else 0,
+            "n_rows": int(a.n_rows or (a.train_size + a.test_size)),
             "features_numeric": NUMERIC_FEATURES,
             "features_categorical": CATEGORICAL_FEATURES,
             "ui_amenities": UI_AMENITIES,

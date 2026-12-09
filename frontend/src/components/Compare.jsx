@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Card, CardHeader, Spinner } from "./ui/Primitives";
-import { api, inr } from "../lib/api";
+import { Card, CardHeader, Spinner, ErrorState } from "./ui/Primitives";
+import { api, inr, formatApiError, waitForBackend, warmupLabel } from "../lib/api";
 import { Plus, Trash2, Loader2 } from "lucide-react";
 
 const DEFAULT_PROP = {
@@ -17,19 +17,36 @@ export default function Compare() {
   ]);
   const [results, setResults] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [warmup, setWarmup] = useState({});
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    api.get("/dataset/summary").then(({ data }) => {
-      setMeta(data);
-      // Update default localities
-      setProps((p) =>
-        p.map((x) => ({
-          ...x,
-          locality: data.localities_by_city[x.city]?.[0] || x.locality,
-        }))
-      );
-    });
-  }, []);
+    let alive = true;
+    setError("");
+    (async () => {
+      try {
+        const ready = await waitForBackend({
+          isAlive: () => alive,
+          onProgress: (info) => { if (alive) setWarmup(info); },
+        });
+        if (!alive || !ready) return;
+        const { data } = await api.get("/dataset/summary", { timeout: 180000 });
+        if (!alive) return;
+        setMeta(data);
+        // Update default localities
+        setProps((p) =>
+          p.map((x) => ({
+            ...x,
+            locality: data.localities_by_city[x.city]?.[0] || x.locality,
+          }))
+        );
+      } catch (err) {
+        if (alive) setError(formatApiError(err));
+      }
+    })();
+    return () => { alive = false; };
+  }, [attempt]);
 
   const update = (i, k, v) =>
     setProps((p) => p.map((x, j) => (j === i ? { ...x, [k]: v } : x)));
@@ -58,7 +75,16 @@ export default function Compare() {
     return idx;
   }, [results]);
 
-  if (!meta) return <div className="card p-10"><Spinner /></div>;
+  if (error) {
+    return (
+      <ErrorState
+        title="Compare tool could not load"
+        message={error}
+        onRetry={() => setAttempt((n) => n + 1)}
+      />
+    );
+  }
+  if (!meta) return <div className="card p-10"><Spinner label={warmupLabel(warmup, "Loading localities")} /></div>;
 
   return (
     <div className="space-y-6">

@@ -1,14 +1,20 @@
 import React, { useEffect, useState } from "react";
-import { Card, CardHeader, Spinner } from "./ui/Primitives";
-import { api, inr, sessionId } from "../lib/api";
+import { Card, CardHeader, Spinner, ErrorState } from "./ui/Primitives";
+import { api, inr, sessionId, formatApiError } from "../lib/api";
 import { Trash2 } from "lucide-react";
 
 export default function History() {
   const [items, setItems] = useState(null);
+  const [error, setError] = useState("");
 
   async function load() {
-    const { data } = await api.get(`/history?session_id=${sessionId()}&limit=100`);
-    setItems(data.items);
+    setError("");
+    try {
+      const { data } = await api.get(`/history?session_id=${sessionId()}&limit=100`);
+      setItems(data.items);
+    } catch (err) {
+      setError(formatApiError(err));
+    }
   }
   useEffect(() => { load(); }, []);
 
@@ -17,7 +23,8 @@ export default function History() {
     load();
   }
 
-  if (!items) return <div className="card p-10"><Spinner /></div>;
+  if (error) return <ErrorState title="History could not load" message={error} onRetry={load} />;
+  if (!items) return <div className="card p-10"><Spinner label="Loading history" /></div>;
 
   return (
     <Card>

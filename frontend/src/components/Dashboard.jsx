@@ -6,45 +6,44 @@ import {
 } from "recharts";
 import { TrendingUp, Database, Sparkles, ArrowUpRight, Cpu } from "lucide-react";
 import { Card, CardHeader, Stat, Spinner, Badge, ErrorState } from "./ui/Primitives";
-import { api, inr, inrCompact, formatApiError } from "../lib/api";
+import { api, inr, inrCompact, formatApiError, waitForBackend, warmupLabel } from "../lib/api";
 
 const TICK = { fontSize: 11, fill: "#64748B" };
 
 export default function Dashboard() {
   const [a, setA] = useState(null);
   const [s, setS] = useState(null);
-  const [status, setStatus] = useState(null);
+  const [warmup, setWarmup] = useState({});
   const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let alive = true;
-    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    setError("");
 
     (async () => {
       try {
-        while (alive) {
-          const { data } = await api.get("/status");
-          if (!alive) return;
-          setStatus(data);
-          if (data.trained) {
-            const [ar, sr] = await Promise.all([
-              api.get("/analytics", { timeout: 180000 }),
-              api.get("/dataset/summary", { timeout: 180000 }),
-            ]);
-            if (!alive) return;
-            setA(ar.data);
-            setS(sr.data);
-            return;
-          }
-          await sleep(3000);
-        }
+        const ready = await waitForBackend({
+          isAlive: () => alive,
+          onProgress: (info) => {
+            if (alive) setWarmup(info);
+          },
+        });
+        if (!alive || !ready) return;
+        const [ar, sr] = await Promise.all([
+          api.get("/analytics", { timeout: 180000 }),
+          api.get("/dataset/summary", { timeout: 180000 }),
+        ]);
+        if (!alive) return;
+        setA(ar.data);
+        setS(sr.data);
       } catch (err) {
         if (!alive) return;
         setError(formatApiError(err));
       }
     })();
     return () => { alive = false; };
-  }, []);
+  }, [attempt]);
 
   if (error) {
     return (
@@ -52,6 +51,7 @@ export default function Dashboard() {
         <ErrorState
           title="Dashboard data could not load"
           message={error}
+          onRetry={() => setAttempt((n) => n + 1)}
         />
         <Card className="p-5 text-sm text-ink-500">
           Expected backend routes:
@@ -66,15 +66,7 @@ export default function Dashboard() {
   if (!a || !s) {
     return (
       <div className="card p-10 grid place-items-center min-h-[60vh]">
-        <Spinner
-          label={
-            status?.trained
-              ? "Loading analytics"
-              : status?.current_model
-                ? `Training ${status.current_model} (${status.models_done || 0}/${status.models_total || 0})`
-                : "Warming ML pipeline on first boot"
-          }
-        />
+        <Spinner label={warmupLabel(warmup, "Loading analytics")} />
       </div>
     );
   }

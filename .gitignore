@@ -4,6 +4,8 @@ node_modules/
 .ruff_cache/
 .emergent/
 .env
+.env.local
+.env.*.local
 dist/
 build/
 *.log

@@ -65,11 +65,22 @@ export function Badge({ children, tone = "neutral" }) {
   );
 }
 
-export function ErrorState({ title = "Something went wrong", message }) {
+export function ErrorState({ title = "Something went wrong", message, onRetry }) {
   return (
-    <div className="rounded-xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-900">
-      <div className="font-semibold">{title}</div>
-      <div className="mt-1 text-rose-800/90">{message}</div>
+    <div className="rounded-xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-900 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div>
+        <div className="font-semibold">{title}</div>
+        <div className="mt-1 text-rose-800/90">{message}</div>
+      </div>
+      {onRetry && (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="btn-secondary shrink-0 bg-white"
+        >
+          Retry
+        </button>
+      )}
     </div>
   );
 }
