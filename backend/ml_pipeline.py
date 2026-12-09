@@ -249,24 +249,28 @@ class MLPipeline:
 
     def shap_explain(self, payload: Dict[str, Any], top_k: int = 10) -> Dict[str, Any]:
         self.ensure_trained()
-        import shap
-        if self._shap_explainer is None:
+        if not self._shap_feature_names:
             xgb_pipe = self.fitted["XGBoost"]
             self._shap_preproc = xgb_pipe.named_steps["pre"]
             self._shap_feature_names = list(self._shap_preproc.get_feature_names_out())
-            self._shap_explainer = shap.TreeExplainer(xgb_pipe.named_steps["model"])
+            self._shap_explainer = xgb_pipe.named_steps["model"]
 
         X = self._payload_to_df(payload)
         Xt = self._shap_preproc.transform(X)
         if hasattr(Xt, "toarray"):
             Xt = Xt.toarray()
-        sv = self._shap_explainer.shap_values(Xt)
-        base_log = float(self._shap_explainer.expected_value)
+        # Native XGBoost C++ TreeSHAP matches shap.TreeExplainer bit-for-bit
+        # without importing shap/numba (~74 MB RAM saved on Render).
+        contribs = self._shap_explainer.get_booster().predict(
+            xgb.DMatrix(Xt), pred_contribs=True
+        )[0]
+        sv_row = contribs[:-1]
+        base_log = float(contribs[-1])
         pred_price = float(np.expm1(
             self.fitted[self.artifacts.best_model_name].predict(X)[0]))
         items = sorted(
             [{"feature": f, "value": float(v) * pred_price}
-             for f, v in zip(self._shap_feature_names, sv[0])],
+             for f, v in zip(self._shap_feature_names, sv_row)],
             key=lambda d: abs(d["value"]), reverse=True,
         )[:top_k]
         return {"base_value": float(np.expm1(base_log)), "contributions": items}

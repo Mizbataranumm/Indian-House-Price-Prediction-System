@@ -27,6 +27,9 @@ export default function Predict() {
   const [downloading, setDownloading] = useState(false);
   const [warmup, setWarmup] = useState({});
   const [error, setError] = useState("");
+  const [predError, setPredError] = useState("");
+  const [shapError, setShapError] = useState("");
+  const [whatifError, setWhatifError] = useState("");
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
@@ -58,33 +61,68 @@ export default function Predict() {
 
   async function runPredict(payload = form) {
     setLoading(true);
-    try {
-      const [p, s] = await Promise.all([
-        api.post(`/predict?save=true&session_id=${sessionId()}`, payload),
-        api.post("/predict/shap", payload),
-      ]);
-      setPred(p.data); setShap(s.data);
-      const base = payload.area_sqft;
-      const areaValues = [
-        Math.max(250, base - 400), Math.max(300, base - 200), base,
-        base + 200, base + 400, base + 800,
-      ];
-      const w = await api.post("/predict/whatif", {
+    setPredError("");
+    setShapError("");
+    setWhatifError("");
+
+    const base = Number(payload.area_sqft) || 900;
+    const areaValues = [
+      Math.max(250, base - 400), Math.max(300, base - 200), base,
+      base + 200, base + 400, base + 800,
+    ];
+
+    const predictReq = api
+      .post(`/predict?save=true&session_id=${sessionId()}`, payload, { timeout: 90000 })
+      .then(({ data }) => setPred(data))
+      .catch(async (err) => {
+        const st = err?.response?.status;
+        if (!err?.response || st === 502 || st === 503 || st === 504) {
+          await waitForBackend({ maxWaitMs: 90000 });
+          const { data } = await api.post(
+            `/predict?save=true&session_id=${sessionId()}`,
+            payload,
+            { timeout: 90000 }
+          );
+          setPred(data);
+          return;
+        }
+        throw err;
+      })
+      .catch((err) => setPredError(formatApiError(err)));
+
+    const shapReq = api
+      .post("/predict/shap", payload, { timeout: 90000 })
+      .then(({ data }) => setShap(data))
+      .catch((err) => setShapError(formatApiError(err)));
+
+    const whatifReq = api
+      .post("/predict/whatif", {
         base: payload, feature: "area_sqft", values: areaValues,
-      });
-      setWhatif(w.data);
-    } finally { setLoading(false); }
+      }, { timeout: 90000 })
+      .then(({ data }) => setWhatif(data))
+      .catch((err) => setWhatifError(formatApiError(err)));
+
+    try {
+      await Promise.allSettled([predictReq, shapReq, whatifReq]);
+    } finally {
+      setLoading(false);
+    }
   }
 
   async function downloadPdf() {
     setDownloading(true);
+    setPredError("");
     try {
-      const res = await api.post("/report/pdf", { input: form }, { responseType: "blob" });
+      const res = await api.post("/report/pdf", { input: form }, { responseType: "blob", timeout: 90000 });
       const url = URL.createObjectURL(new Blob([res.data], { type: "application/pdf" }));
       const a = document.createElement("a");
       a.href = url; a.download = "house_price_report.pdf"; a.click();
       URL.revokeObjectURL(url);
-    } finally { setDownloading(false); }
+    } catch (err) {
+      setPredError(formatApiError(err));
+    } finally {
+      setDownloading(false);
+    }
   }
 
   const allPreds = useMemo(() => {
@@ -226,6 +264,13 @@ export default function Predict() {
 
       {/* Right: results */}
       <div className="space-y-6">
+        {predError && (
+          <ErrorState
+            title="Prediction failed"
+            message={predError}
+            onRetry={() => runPredict(form)}
+          />
+        )}
         {/* Headline result */}
         <Card data-testid="prediction-result-card">
           <div className="grid md:grid-cols-[1.2fr_1fr] gap-6 p-6">
@@ -298,6 +343,10 @@ export default function Predict() {
                   </Bar>
                 </BarChart>
               </ResponsiveContainer>
+            ) : shapError ? (
+              <div className="grid place-items-center h-full text-rose-700 text-sm text-center px-4">
+                {shapError}
+              </div>
             ) : (
               <div className="grid place-items-center h-full text-ink-500 text-sm">Loading…</div>
             )}
@@ -322,6 +371,10 @@ export default function Predict() {
                   <Line type="monotone" dataKey="predicted_price" stroke="#2563EB" strokeWidth={2.5} dot={{ r: 3 }} />
                 </LineChart>
               </ResponsiveContainer>
+            ) : whatifError ? (
+              <div className="grid place-items-center h-full text-rose-700 text-sm text-center px-4">
+                {whatifError}
+              </div>
             ) : (
               <div className="grid place-items-center h-full text-ink-500 text-sm">Loading…</div>
             )}

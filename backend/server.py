@@ -29,7 +29,12 @@ _memory_predictions: List[Dict[str, Any]] = []
 
 if MONGO_URL and DB_NAME:
     try:
-        client = AsyncIOMotorClient(MONGO_URL, serverSelectionTimeoutMS=5000)
+        client = AsyncIOMotorClient(
+            MONGO_URL,
+            serverSelectionTimeoutMS=3000,
+            connectTimeoutMS=3000,
+            socketTimeoutMS=4000,
+        )
         db = client[DB_NAME]
     except Exception as exc:
         log.warning(
@@ -158,17 +163,23 @@ def _warmup():
 
 async def _save_prediction(rec: Dict[str, Any]) -> None:
     if db is not None:
-        await db.predictions.insert_one(rec.copy())
-        return
+        try:
+            await db.predictions.insert_one(rec.copy())
+            return
+        except Exception as exc:
+            log.warning("MongoDB save failed (%s); falling back to memory", exc)
     _memory_predictions.append(rec.copy())
 
 
 async def _list_predictions(session_id: str, limit: int) -> List[Dict[str, Any]]:
     if db is not None:
-        cur = db.predictions.find(
-            {"session_id": session_id}, {"_id": 0}
-        ).sort("created_at", -1).limit(limit)
-        return [r async for r in cur]
+        try:
+            cur = db.predictions.find(
+                {"session_id": session_id}, {"_id": 0}
+            ).sort("created_at", -1).limit(limit)
+            return [r async for r in cur]
+        except Exception as exc:
+            log.warning("MongoDB list failed (%s); falling back to memory", exc)
 
     items = [r for r in reversed(_memory_predictions)
              if r["session_id"] == session_id]
@@ -177,8 +188,11 @@ async def _list_predictions(session_id: str, limit: int) -> List[Dict[str, Any]]
 
 async def _clear_predictions(session_id: str) -> int:
     if db is not None:
-        res = await db.predictions.delete_many({"session_id": session_id})
-        return int(res.deleted_count)
+        try:
+            res = await db.predictions.delete_many({"session_id": session_id})
+            return int(res.deleted_count)
+        except Exception as exc:
+            log.warning("MongoDB clear failed (%s); falling back to memory", exc)
 
     before = len(_memory_predictions)
     _memory_predictions[:] = [
